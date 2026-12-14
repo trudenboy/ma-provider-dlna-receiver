@@ -6,14 +6,16 @@ title: Configuration
 
 ## Adding DLNA Receiver to Music Assistant
 
-1. Open **Music Assistant → Settings → Plugins**.
-2. Click **Add Provider** and select **DLNA Receiver**.
+1. Open **Music Assistant → Settings → Marketplace** and enable the
+   **Community catalog**.
+2. Search for **DLNA Receiver** and add the provider.
 3. Pick one or more **Connected players** and save.
 4. Open a DLNA control point on the same network and select the advertised
    renderer.
 
 No account or authentication is required: the provider is a local UPnP
-MediaRenderer and accepts streams from the LAN.
+MediaRenderer and accepts streams from the LAN. Music Assistant 2.11 or newer
+is required.
 
 ## Settings
 
@@ -24,9 +26,9 @@ MediaRenderer and accepts streams from the LAN.
 | **Bind IP** | IPv4 address for the UPnP HTTP servers and SSDP. Must be a concrete address, not `0.0.0.0` or loopback. | auto-detected |
 | **HTTP port** | Base port for the UPnP HTTP servers. Multiple renderers increment it (`8298`, `8299`, …). | `8298` |
 
-Only `player`, `stereo_pair` and `group` clients are offered in **Connected
-players**. Display, light, visualizer and source clients cannot render audio and
-are excluded.
+Only playback-capable clients (`player`, `multi_channel` and `group`) are
+offered in **Connected players**. Display, light, visualizer and source clients
+cannot render audio and are excluded.
 
 > **Upgrading from 1.2.x:** the old `target_players` selection is not migrated.
 > Re-select the players under **Connected players** after upgrading to 1.3.0.

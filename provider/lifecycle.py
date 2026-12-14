@@ -180,9 +180,9 @@ class RendererRegistry:
 
     def _eligible_all_players(self) -> list[Player]:
         """Return non-protocol players excluding this registry's own renderers."""
-        players = self.mass.players.all_players(
+        players = self.mass.players.iter_players(
             return_unavailable=True,
-            return_protocol_players=False,
+            return_disabled=False,
         )
         candidate_uuids = self._own_uuids | {
             normalize_udn_uuid(deterministic_udn(player.player_id)) for player in players
@@ -297,7 +297,7 @@ class RendererRegistry:
     @staticmethod
     def _display_name(player: Player) -> str:
         """Return the best display name exposed by a player object."""
-        return str(player.display_name or player.name or player.player_id)
+        return str(player.name or player.player_id)
 
 
 def normalize_udn_uuid(value: str) -> str:

@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.3.1] - 2026-12-14
+
+### Added
+
+- The provider manifest now declares its live audio-source capability and links to its issue tracker for support.
+- CI now runs the official Music Assistant community-catalog checks against the 2.11 and nightly server channels.
+
+### Changed
+
+- Compatibility with Music Assistant 2.11: connected-player discovery, renderer source ownership, playback pause/resume, and live metadata updates now follow the 2.11 server contracts.
+- Renderer audio sources now report their bound player and use the provider name, matching Music Assistant's source list.
+- The provider documentation link now opens the published DLNA Receiver guide, and Music Assistant 2.11 or newer is required.
+- Configuration help now uses the connected-player terminology and describes the empty-selection behavior accurately.
+
+### Fixed
+
+- Live track metadata and playback progress now reach Music Assistant 2.11 players during DLNA playback.
+- Sender Pause and resume now control the bound output player on Music Assistant 2.11.
+- Releasing a live DLNA source in Music Assistant now resets the renderer transport state and clears stale playback ownership.
+
 ## [1.3.0] - 2026-10-29
 
 ### Changed

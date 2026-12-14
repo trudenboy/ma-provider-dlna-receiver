@@ -28,4 +28,7 @@ curl -sI -o /dev/null -w '%{http_code}\n' \
   https://www.music-assistant.io/plugins/dlna-receiver/
 ```
 
-Expect `200`. The provider manifest already points at that URL.
+Expect `200`. While this upstream page is pending, the provider manifest points
+at the published project documentation,
+`https://trudenboy.github.io/ma-provider-dlna-receiver/`. Switch the manifest
+back to the upstream URL once this docs PR is merged.
