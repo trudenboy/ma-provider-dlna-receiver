@@ -7,8 +7,10 @@ and the steps still owned by the repository maintainer.
 ## Current state (2026-12-14)
 
 - Repository: `trudenboy/ma-provider-dlna-receiver` (`dev`, Apache-2.0).
-- Latest release: `v1.3.0` (2026-10-29), which predates the Music Assistant 2.11
-  compatibility fixes.
+- Previous release: `v1.3.0` (2026-10-29), which predates the Music Assistant
+  2.11 compatibility fixes.
+- Release with fixes: `v1.3.1` (maintainer `VERSION` bump included in the
+  compatibility PR; `CHANGELOG.md` entry dated 2026-12-14).
 - Open pull requests: none.
 - Open issues:
   - #192 "How do I install this?" (2026-11-09) — the provider is not discoverable
@@ -59,13 +61,13 @@ Verified locally against the official server images:
 
 ## Release and submission steps (maintainer)
 
-The PR must not bump `VERSION`; it is maintainer-owned. To publish:
+To publish:
 
-1. Merge the compatibility PR into `dev`. (`CHANGELOG.md` already has the 1.3.1
-   entry.)
-2. Bump `VERSION` from `1.3.0` to `1.3.1` on `dev`. The release pipeline creates
-   tag `v1.3.1` and a published, non-prerelease GitHub release; alternatively
-   run the **Release** workflow with version `1.3.1`.
+1. Merge the compatibility PR into `dev`. It includes the maintainer `VERSION`
+   bump to `1.3.1` and the 1.3.1 `CHANGELOG.md` entry.
+2. Confirm the pipeline creates tag `v1.3.1` and a published, non-prerelease
+   GitHub release. If the release was created by hand, run the **Release**
+   workflow with version `1.3.1`.
 3. Confirm the GitHub release `v1.3.1` is published (not draft or pre-release),
    its tag matches the version, and the release notes are the 1.3.1 changelog
    text (up to 5,000 characters) — the catalog copies the release notes for the
