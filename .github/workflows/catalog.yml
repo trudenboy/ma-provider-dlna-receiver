@@ -1,0 +1,27 @@
+name: Community catalog
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  catalog:
+    name: Catalog checks (${{ matrix.channel }})
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ["2.11", "nightly"]
+    uses: music-assistant/community-catalog/.github/workflows/check-provider.yml@main
+    with:
+      folder: provider
+      channel: ${{ matrix.channel }}

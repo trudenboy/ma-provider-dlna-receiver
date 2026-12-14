@@ -38,12 +38,13 @@ connected player per Music Assistant instance.
 
 **Symptoms:** A player is not listed in the Music Assistant renderer list.
 
-**Cause:** Only playback-capable players (`player`, `stereo_pair`, `group`) are
-eligible. Display, light, visualizer and source clients are intentionally
+**Cause:** Only playback-capable players (`player`, `multi_channel`, `group`)
+are eligible. Display, light, visualizer and source clients are intentionally
 excluded. If **Connected players** is non-empty, only those players are used.
 
-**Fix:** Select the player under **Settings → Plugins → DLNA Receiver →
-Connected players**, or clear the selection to expose every eligible player.
+**Fix:** Select the player under **Settings → Marketplace → DLNA Receiver** (or
+the provider's settings page) **→ Connected players**, or clear the selection to
+expose every eligible player.
 
 ---
 

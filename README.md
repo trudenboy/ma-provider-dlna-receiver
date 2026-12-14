@@ -59,7 +59,24 @@ points see them individually:
 Each renderer has a stable UDN (UUID5 derived from player ID) so bookmarks
 in BubbleUPnP / mconnect persist across restarts.
 
-## Quick start
+## Installation
+
+DLNA Receiver is distributed through the
+[Music Assistant community catalog](https://github.com/music-assistant/community-catalog)
+rather than bundled with the Music Assistant server.
+
+1. In Music Assistant, open **Settings → Marketplace** and enable the
+   **Community catalog**.
+2. Search for **DLNA Receiver** and add the provider.
+3. Select one or more players under **Connected players** and save.
+4. Open a DLNA control point on the same network and select the advertised
+   renderer.
+
+Requires **Music Assistant 2.11 or newer**. No account or credentials are
+needed. In Docker, run Music Assistant with `network_mode: host` so SSDP
+discovery and the renderer ports are reachable.
+
+## Development quick start
 
 ### Docker (recommended)
 
@@ -119,7 +136,8 @@ scripts/
 
 ## Status
 
-🧪 **Experimental** — under active development.
+🧪 **Experimental** — under active development. Requires Music Assistant 2.11
+or newer.
 
 ## License
 
