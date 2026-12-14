@@ -116,7 +116,7 @@ class RendererRegistry:
             for source_id in list(self.instances):
                 try:
                     await self._remove_instance(source_id)
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001 - collect all stop failures
                     errors.append(err)
             if errors:
                 raise ExceptionGroup("Failed to stop renderer registry", errors)
@@ -273,11 +273,11 @@ class RendererRegistry:
         errors: list[Exception] = []
         try:
             await self._stop_instance_resources(instance)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - collect all cleanup failures
             errors.append(err)
         try:
             self._callbacks.on_instance_removed(source_id, instance)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - collect all cleanup failures
             errors.append(err)
         if errors:
             raise ExceptionGroup(f"Failed to remove renderer {source_id}", errors)
@@ -289,7 +289,7 @@ class RendererRegistry:
         for stop in (instance.ssdp.stop, instance.renderer.stop):
             try:
                 await stop()
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - collect all stop failures
                 errors.append(err)
         if errors:
             raise ExceptionGroup("Failed to stop renderer resources", errors)
