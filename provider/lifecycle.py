@@ -180,10 +180,10 @@ class RendererRegistry:
 
     def _eligible_all_players(self) -> list[Player]:
         """Return non-protocol players excluding this registry's own renderers."""
-        players = self.mass.players.iter_players(
+        players = list(self.mass.players.iter_players(
             return_unavailable=True,
             return_disabled=False,
-        )
+        ))
         candidate_uuids = self._own_uuids | {
             normalize_udn_uuid(deterministic_udn(player.player_id)) for player in players
         }
