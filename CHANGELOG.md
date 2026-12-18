@@ -1,5 +1,11 @@
 # Changelog
 
+## [dev]
+
+### Fixed
+
+- Fixed a bug that prevented DLNA renderers from being created for eligible players on Music Assistant 2.11.
+
 ## [1.3.1] - 2026-12-14
 
 ### Added
