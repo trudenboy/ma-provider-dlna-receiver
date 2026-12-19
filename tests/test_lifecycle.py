@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
@@ -98,11 +99,11 @@ class _Players:
         return_unavailable: bool = True,
         return_disabled: bool = False,
         provider_filter: str | None = None,
-    ) -> list[object]:
+    ) -> Iterator[object]:
         del return_unavailable, return_disabled, provider_filter
         if self.on_scan:
             self.on_scan()
-        return list(self.items.values())
+        return iter(self.items.values())
 
     def get_player(self, player_id: str) -> object | None:
         return self.items.get(player_id)
@@ -254,6 +255,33 @@ async def test_start_subscribes_before_initial_player_scan() -> None:
         EventType.PLAYER_UPDATED,
     )
     await registry.stop()
+
+
+async def test_selected_players_from_one_shot_scans() -> None:
+    """Discover selected players both at startup and when a new player appears."""
+    mass = _Mass(
+        [
+            _player("office", "Office", "device-office"),
+            _player("kitchen", "Kitchen", "device-kitchen"),
+        ]
+    )
+    registry = RendererRegistry(
+        mass=cast("Any", mass),
+        target_player_ids=frozenset({"kitchen", "bedroom"}),
+        friendly_prefix="Music Assistant",
+        bind_ip="192.0.2.10",
+        base_port=8298,
+        callbacks=_callbacks(),
+    )
+
+    await registry.start()
+    try:
+        assert set(registry.instances) == {"kitchen"}
+        mass.players.items["bedroom"] = _player("bedroom", "Bedroom", "device-bedroom")
+        await mass.emit(EventType.PLAYER_ADDED, "bedroom")
+        assert set(registry.instances) == {"kitchen", "bedroom"}
+    finally:
+        await registry.stop()
 
 
 async def test_non_playback_players_do_not_get_renderers() -> None:

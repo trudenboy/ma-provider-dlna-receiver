@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.2] - 2026-12-19
+
+### Fixed
+
+- Eligible players now appear as DLNA renderers on Music Assistant 2.11, both at startup and when added later.
+
 ## [1.3.1] - 2026-12-14
 
 ### Added
