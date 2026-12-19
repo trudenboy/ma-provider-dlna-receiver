@@ -25,5 +25,8 @@ class RendererInstance:
     stream_metadata: StreamMetadata | None = None
     play_start_time: float | None = None
     elapsed_offset: int = 0
+    pending_seek: int | None = None
+    last_seek: tuple[int, float] | None = None
+    is_live: bool = False
     metadata_dirty: bool = False
     last_metadata_push: float = 0.0

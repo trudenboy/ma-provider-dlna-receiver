@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.2] - 2026-12-19
+
+### Added
+
+- DLNA controllers can now seek forward and backward within finite tracks on a single player. Seeking while paused keeps the player paused until playback resumes.
+
 ## [1.3.1] - 2026-12-14
 
 ### Added

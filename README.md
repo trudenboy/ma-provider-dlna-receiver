@@ -76,6 +76,28 @@ Requires **Music Assistant 2.11 or newer**. No account or credentials are
 needed. In Docker, run Music Assistant with `network_mode: host` so SSDP
 discovery and the renderer ports are reachable.
 
+## Seeking within a track
+
+Select the renderer in your DLNA controller and use the progress bar. If the
+controller remembers an older device description, disconnect and select the
+renderer again. Both `REL_TIME` and `ABS_TIME` count from the start of the
+current track. Positions are rounded down to whole seconds. A seek while
+paused or stopped takes effect on the next Play.
+
+The sender must supply a duration and a URL the server can open again.
+Seeking is unavailable for live broadcasts, playlists served as a single
+stream, and grouped outputs. A playlist managed by the sender can still seek
+within individual tracks. The receiver does not skip tracks or take over
+the sender's queue.
+
+On seek, Music Assistant reopens the track through the same HTTP checks as
+the initial request. FFmpeg decodes from the start and supplies the remaining
+audio as stereo 24-bit, 48 kHz WAV to Music Assistant. This can introduce a
+brief pause, particularly for long tracks or slow sources. If the first audio
+cannot be prepared in nine seconds, the receiver rejects the seek before
+releasing the original stream. If the output fails to load the replacement
+after the original session ends, playback may stop.
+
 ## Development quick start
 
 ### Docker (recommended)
@@ -112,6 +134,7 @@ provider/
   __init__.py      — setup(), get_config_entries()
   provider.py      — DLNAReceiverProvider + RendererInstance
   renderer.py      — UPnP MediaRenderer HTTP server + SOAP + GENA eventing
+  seek.py          — decoded time offsets and single-use stream handoff
   eventing.py      — GENA subscription manager (SUBSCRIBE/NOTIFY)
   ssdp.py          — SSDP advertisement and M-SEARCH responder
   constants.py     — UPnP URNs, config keys, defaults
@@ -128,7 +151,7 @@ scripts/
 
 ## UPnP compliance
 
-- **AVTransport**: SetAVTransportURI, Play, Pause, Stop, Seek, GetTransportInfo, GetPositionInfo, GetMediaInfo
+- **AVTransport**: SetAVTransportURI, Play, Pause, Stop, Seek, GetCurrentTransportActions, GetTransportInfo, GetPositionInfo, GetMediaInfo
 - **RenderingControl**: GetVolume, SetVolume, GetMute, SetMute
 - **ConnectionManager**: GetProtocolInfo, GetCurrentConnectionIDs, GetCurrentConnectionInfo
 - **GENA Eventing**: SUBSCRIBE/UNSUBSCRIBE/NOTIFY with LastChange events

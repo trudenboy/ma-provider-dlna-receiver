@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import xml.etree.ElementTree as ET
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from provider.constants import SUPPORTED_MIME_TYPES
+from provider.constants import SUPPORTED_MIME_TYPES, UPNP_SERVICE_AV_TRANSPORT
 from provider.metadata import parse_didl_metadata
 from provider.renderer import SCPD_CACHE, UPnPRenderer
 
@@ -304,6 +305,247 @@ async def test_seek_action(client: TestClient[Request, Application]) -> None:
     text = await resp.text()
     assert "<errorCode>710</errorCode>" in text
     assert "Seek mode not supported" in text
+
+
+async def _transport(
+    client: TestClient[Request, Application],
+    action: str,
+    *,
+    fault: int | None = None,
+    **arguments: str,
+) -> ET.Element:
+    """Send a SOAP envelope and check the response action or UPnP fault."""
+    envelope = ET.Element("s:Envelope", {"xmlns:s": "http://schemas.xmlsoap.org/soap/envelope/"})
+    body = ET.SubElement(envelope, "s:Body")
+    request = ET.SubElement(body, f"u:{action}", {"xmlns:u": UPNP_SERVICE_AV_TRANSPORT})
+    for key, value in {"InstanceID": "0", **arguments}.items():
+        ET.SubElement(request, key).text = value
+    async with client.post(
+        "/AVTransport/control",
+        headers={"SOAPACTION": f'"{UPNP_SERVICE_AV_TRANSPORT}#{action}"'},
+        data=ET.tostring(envelope),
+    ) as response:
+        assert response.status == (500 if fault is not None else 200)
+        result = ET.fromstring(await response.read())  # noqa: S314
+    if fault is not None:
+        assert result.findtext(".//{*}Fault/detail/{*}UPnPError/{*}errorCode") == str(fault)
+    else:
+        assert result.find(f".//{{{UPNP_SERVICE_AV_TRANSPORT}}}{action}Response") is not None
+    return result
+
+
+async def test_seek_service_description(client: TestClient[Request, Application]) -> None:
+    """Control points discover both time units and eventing via LastChange only."""
+    response = await client.get("/AVTransport/description.xml")
+    description = ET.fromstring(await response.read())  # noqa: S314
+    actions = {a.findtext("{*}name"): a for a in description.findall(".//{*}action")}
+    args = actions["GetCurrentTransportActions"].findall(".//{*}argument")
+    assert [
+        (a.findtext("{*}name"), a.findtext("{*}direction"), a.findtext("{*}relatedStateVariable"))
+        for a in args
+    ] == [
+        ("InstanceID", "in", "A_ARG_TYPE_InstanceID"),
+        ("Actions", "out", "CurrentTransportActions"),
+    ]
+    variables = {v.findtext("{*}name"): v for v in description.findall(".//{*}stateVariable")}
+    modes = variables["A_ARG_TYPE_SeekMode"].findall(".//{*}allowedValue")
+    assert {mode.text for mode in modes} == {"REL_TIME", "ABS_TIME"}
+    assert variables["CurrentTransportActions"].get("sendEvents") == "no"
+    assert variables["LastChange"].get("sendEvents") == "yes"
+
+
+@pytest.mark.parametrize(
+    ("mode", "target", "position", "reported"),
+    [
+        ("REL_TIME", "0:00:00", 0, "00:00:00"),
+        ("REL_TIME", "00:00:12.345", 12, "00:00:12"),
+        ("ABS_TIME", "01:02:03.999", 3723, "01:02:03"),
+        ("ABS_TIME", "0:00:10.1/2", 10, "00:00:10"),
+    ],
+)
+async def test_seek_uses_start_of_single_track(
+    client: TestClient[Request, Application],
+    renderer: UPnPRenderer,
+    mode: str,
+    target: str,
+    position: int,
+    reported: str,
+) -> None:
+    """Both seek modes are offsets from the beginning, even for a backward seek."""
+    offsets = [90]
+
+    async def seek(seconds: int) -> bool:
+        offsets.append(seconds)
+        return True
+
+    renderer.on_seek = seek
+    renderer.seekable = lambda: True
+    renderer.on_get_position = lambda: (offsets[-1], 4000)
+    await _transport(client, "SetAVTransportURI", CurrentURI="https://example.org/song")
+    await _transport(client, "Play", Speed="1")
+    await _transport(client, "Seek", Unit=mode, Target=target)
+    assert offsets == [90, position]
+    assert renderer.transport_state == "PLAYING"
+    info = await _transport(client, "GetPositionInfo")
+    assert info.findtext(".//RelTime") == info.findtext(".//AbsTime") == reported
+    assert info.findtext(".//TrackDuration") == "01:06:40"
+
+
+async def test_current_actions_follow_seekability_and_last_change(
+    client: TestClient[Request, Application],
+    renderer: UPnPRenderer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seek availability and the duration must agree in SOAP and GENA."""
+    changes: list[str] = []
+
+    async def notify(variables: dict[str, str]) -> None:
+        changes.append(variables["LastChange"])
+
+    async def reject(_seconds: int) -> bool:
+        pytest.fail("An unavailable seek must not reach the provider")
+
+    monkeypatch.setattr(renderer._evt_av_transport, "notify", notify)
+    renderer.on_seek = reject
+    renderer.seekable = lambda: True
+    renderer.on_get_position = lambda: (0, 180)
+    assert (await _transport(client, "GetCurrentTransportActions")).findtext(".//Actions") == ""
+    await _transport(client, "Seek", Unit="REL_TIME", Target="0:00:10", fault=701)
+    await _transport(client, "SetAVTransportURI", CurrentURI="https://example.org/song")
+    for command, expected in [
+        ("", "Play,Seek"),
+        ("Play", "Stop,Pause,Seek"),
+        ("Pause", "Play,Stop,Seek"),
+        ("Stop", "Play,Seek"),
+    ]:
+        if command:
+            await _transport(client, command)
+        available = await _transport(client, "GetCurrentTransportActions")
+        assert available.findtext(".//Actions") == expected
+        event = ET.fromstring(changes.pop(0))  # noqa: S314
+        state = {v.tag.split("}")[-1]: v.get("val") for v in event[0]}
+        assert state["CurrentTransportActions"] == expected
+        assert state["CurrentTrackDuration"] == state["CurrentMediaDuration"] == "00:03:00"
+        assert "RelativeTimePosition" not in state
+        assert "AbsoluteTimePosition" not in state
+
+    renderer.seekable = lambda: False
+    assert (await _transport(client, "GetCurrentTransportActions")).findtext(".//Actions") == "Play"
+    await _transport(client, "Seek", Unit="ABS_TIME", Target="0:00:10", fault=710)
+    renderer.seekable = lambda: True
+    renderer.on_get_position = lambda: (0, 0)
+    assert (await _transport(client, "GetCurrentTransportActions")).findtext(".//Actions") == "Play"
+    await _transport(client, "Seek", Unit="REL_TIME", Target="0:00:10", fault=710)
+    assert not changes
+
+
+async def test_playing_claim_refreshes_seek_in_last_change(
+    client: TestClient[Request, Application],
+    renderer: UPnPRenderer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late source claim enables Seek without another PLAYING transition."""
+    events: list[dict[str, str | None]] = []
+
+    async def notify(variables: dict[str, str]) -> None:
+        event = ET.fromstring(variables["LastChange"])  # noqa: S314
+        events.append({v.tag.split("}")[-1]: v.get("val") for v in event[0]})
+
+    async def seek(_seconds: int) -> bool:
+        pytest.fail("Refreshing actions must not seek")
+
+    monkeypatch.setattr(renderer._evt_av_transport, "notify", notify)
+    claimed = False
+    renderer.on_seek = seek
+    renderer.seekable = lambda: claimed
+    renderer.on_get_position = lambda: (0, 180)
+    await _transport(client, "SetAVTransportURI", CurrentURI="https://example.org/song")
+    await _transport(client, "Play")
+    assert events[-1]["CurrentTransportActions"] == "Stop,Pause"
+
+    claimed = True
+    await renderer.refresh_transport_actions()
+    assert events[-1]["TransportState"] == "PLAYING"
+    assert events[-1]["CurrentTransportActions"] == "Stop,Pause,Seek"
+    assert renderer.transport_state == "PLAYING"
+
+
+async def test_pending_seek_allows_position_reads_but_serializes_stop(
+    client: TestClient[Request, Application], renderer: UPnPRenderer
+) -> None:
+    """Stop cannot overtake replacement playback or leave it running."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    commands: list[str] = []
+
+    async def seek(_seconds: int) -> bool:
+        started.set()
+        await release.wait()
+        commands.append("seek")
+        return True
+
+    async def stop() -> bool:
+        commands.append("stop")
+        return True
+
+    renderer.on_seek = seek
+    renderer.on_stop = stop
+    renderer.seekable = lambda: True
+    renderer.on_get_position = lambda: (5, 60)
+    await _transport(client, "SetAVTransportURI", CurrentURI="https://example.org/song")
+    await _transport(client, "Play")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(_transport(client, "Seek", Unit="REL_TIME", Target="0:00:30"))
+        await started.wait()
+        tasks.create_task(_transport(client, "Stop"))
+        try:
+            info = await _transport(client, "GetPositionInfo")
+            assert info.findtext(".//RelTime") == "00:00:05"
+        finally:
+            release.set()
+    assert commands == ["seek", "stop"]
+    assert renderer.transport_state == "STOPPED"
+
+
+async def test_seek_faults_leave_paused_track_intact(
+    client: TestClient[Request, Application], renderer: UPnPRenderer
+) -> None:
+    """Validation and provider rejection preserve the loaded URI, position and state."""
+    calls: list[int] = []
+
+    async def reject(seconds: int) -> bool:
+        calls.append(seconds)
+        return False
+
+    renderer.on_seek = reject
+    renderer.seekable = lambda: True
+    renderer.on_get_position = lambda: (15, 60)
+    await _transport(client, "SetAVTransportURI", CurrentURI="https://example.org/song")
+    await _transport(client, "Play")
+    await _transport(client, "Pause")
+    await _transport(client, "GetCurrentTransportActions", InstanceID="1", fault=718)
+    await _transport(client, "Seek", InstanceID="1", Unit="REL_TIME", Target="0:00:00", fault=718)
+    await _transport(client, "Seek", Unit="TRACK_NR", Target="1", fault=710)
+    await _transport(client, "Seek", Unit="REL_TIME", fault=402)
+    for target in [
+        "-0:00:01",
+        "00:60:00",
+        "00:00:60",
+        "0:01:00",
+        "15",
+        "01:35",
+        "0:0:01",
+        "0:00:01.x",
+        "9" * 5000 + ":00:00",
+    ]:
+        await _transport(client, "Seek", Unit="REL_TIME", Target=target, fault=711)
+    assert not calls
+    await _transport(client, "Seek", Unit="REL_TIME", Target="0:00:45", fault=701)
+    assert calls == [45]
+    assert renderer.transport_state == "PAUSED_PLAYBACK"
+    info = await _transport(client, "GetPositionInfo")
+    assert info.findtext(".//TrackURI") == "https://example.org/song"
+    assert info.findtext(".//RelTime") == "00:00:15"
 
 
 async def test_get_position_info(

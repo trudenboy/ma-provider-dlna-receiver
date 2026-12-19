@@ -47,6 +47,8 @@ class RendererCallbacks:
     on_pause: PauseCallback
     on_stop: StopCallback
     on_get_position: PositionCallback
+    on_seek: Callable[[RendererInstance, int], Awaitable[bool]]
+    seekable: Callable[[RendererInstance], bool]
     on_get_volume: VolumeGetterCallback
     on_get_mute: MuteGetterCallback
     on_set_volume: VolumeCallback
@@ -239,6 +241,8 @@ class RendererRegistry:
         renderer.on_pause = lambda: self._callbacks.on_pause(instance)
         renderer.on_stop = lambda: self._callbacks.on_stop(instance)
         renderer.on_get_position = lambda: self._callbacks.on_get_position(instance)
+        renderer.seekable = lambda: self._callbacks.seekable(instance)
+        renderer.on_seek = lambda seconds: self._callbacks.on_seek(instance, seconds)
         renderer.on_get_volume = lambda: self._callbacks.on_get_volume(instance)
         renderer.on_get_mute = lambda: self._callbacks.on_get_mute(instance)
         renderer.on_set_volume = lambda volume: self._callbacks.on_set_volume(instance, volume)
