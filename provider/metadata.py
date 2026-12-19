@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 from .models import RendererInstance
 
 LOGGER = logging.getLogger(__name__)
 
 _MAX_DIDL_CHARS = 64 * 1024
+_UPNP_TIME = re.compile(r"\+?([0-9]+(?::[0-5][0-9]){0,2})(?:\.([0-9]+)(?:/([0-9]+))?)?")
+_PLAYLIST_TYPES = {
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+    "audio/x-scpls",
+}
 _EMPTY_METADATA: dict[str, str | None] = {
     "title": None,
     "artist": None,
@@ -20,8 +30,13 @@ _EMPTY_METADATA: dict[str, str | None] = {
 }
 
 
-def parse_didl_metadata(metadata: str | None) -> dict[str, str | None]:
-    """Parse the supported fields from DIDL-Lite metadata."""
+def parse_didl_metadata(metadata: str | None, uri: str | None = None) -> dict[str, str | None]:
+    """
+    Read sender metadata and the resource selected by the control point.
+
+    :param metadata: DIDL-Lite document from SetAVTransportURI.
+    :param uri: CurrentURI, used to distinguish alternate versions of the same item.
+    """
     result = _EMPTY_METADATA.copy()
     if not metadata:
         return result
@@ -37,7 +52,7 @@ def parse_didl_metadata(metadata: str | None) -> dict[str, str | None]:
     try:
         root = ET.fromstring(metadata)  # noqa: S314
     except ET.ParseError:
-        LOGGER.info("Failed to parse DIDL-Lite metadata: %s", metadata[:300])
+        LOGGER.info("Invalid DIDL-Lite metadata")
         return result
 
     namespace = {
@@ -67,28 +82,61 @@ def parse_didl_metadata(metadata: str | None) -> dict[str, str | None]:
     if artwork is not None and artwork.text:
         result["image_url"] = artwork.text
 
-    resource = item.find("didl:res", namespace)
-    if resource is not None and (duration := resource.get("duration")):
-        result["duration"] = duration
+    if item_class := item.findtext("upnp:class", namespaces=namespace):
+        result["upnp_class"] = item_class.strip()
+
+    resources = item.findall("didl:res", namespace)
+    for resource in resources:
+        if uri and len(resources) > 1 and (resource.text or "").strip() != uri:
+            continue
+        if duration := resource.get("duration"):
+            result["duration"] = duration
+        protocol = resource.get("protocolInfo", "").split(":", 3)
+        if len(protocol) == 4:
+            result["mime_type"] = protocol[2].partition(";")[0].strip().lower()
+        break
 
     return result
 
 
-def parse_duration(value: str | None) -> int | None:
-    """Convert an UPnP duration value to whole seconds."""
+def is_live_stream(uri: str, metadata: dict[str, str | None]) -> bool:
+    """Exclude broadcasts and playlists even if a sender supplied a track duration."""
+    item_class = (metadata.get("upnp_class") or "").lower()
+    return (
+        item_class.startswith(
+            ("object.item.audioitem.audiobroadcast", "object.item.videoitem.videobroadcast")
+        )
+        or metadata.get("mime_type") in _PLAYLIST_TYPES
+        or urlsplit(uri).path.lower().endswith((".m3u", ".m3u8", ".pls"))
+    )
+
+
+def parse_duration(value: str | None, *, require_hours: bool = False) -> int | None:
+    """
+    Convert a non-negative time to whole seconds without rounding.
+
+    :param value: UPnP time with optional decimal or rational fractional seconds.
+    :param require_hours: Require H+:MM:SS for Seek. DIDL also accepts MM:SS and seconds.
+    """
     if not value:
         return None
-    try:
-        parts = value.split(":")
-        if len(parts) == 3:
-            hours, minutes, seconds = parts
-            return int(hours) * 3600 + int(minutes) * 60 + int(float(seconds))
-        if len(parts) == 2:
-            minutes, seconds = parts
-            return int(minutes) * 60 + int(float(seconds))
-        return int(float(value))
-    except ValueError, TypeError:
+    match = _UPNP_TIME.fullmatch(value.strip())
+    if not match:
         return None
+    whole, numerator, denominator = match.groups()
+    parts = whole.split(":")
+    if require_hours and len(parts) != 3:
+        return None
+    try:
+        if denominator is not None and int(numerator) >= int(denominator):
+            return None
+        seconds = 0
+        for part in parts:
+            seconds = seconds * 60 + int(part)
+    except ValueError:
+        # Python rejects unbounded integer strings from an untrusted sender.
+        return None
+    return seconds
 
 
 def position_for(instance: RendererInstance, now: float | None = None) -> tuple[int, int]:
@@ -120,5 +168,7 @@ def clear_playback(instance: RendererInstance) -> None:
     """Clear transient playback state for a renderer instance."""
     instance.play_start_time = None
     instance.elapsed_offset = 0
+    instance.pending_seek = None
+    instance.last_seek = None
     instance.stream_metadata = None
     instance.metadata_dirty = False

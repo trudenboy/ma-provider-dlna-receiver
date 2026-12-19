@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, cast
 
+import pytest
 from music_assistant_models.streamdetails import StreamMetadata
 
 from provider.metadata import (
     clear_playback,
     freeze_elapsed,
+    is_live_stream,
     parse_didl_metadata,
     parse_duration,
     position_for,
@@ -97,6 +100,84 @@ def test_parse_duration_accepts_upnp_formats() -> None:
     assert parse_duration("invalid") is None
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "-1",
+        "nan",
+        "inf",
+        "1e309",
+        "1e3",
+        "00:60:00",
+        "00:00:60",
+        "00:-1:01",
+        "0:00:04.2/2",
+        "0:00:04.0/0",
+        "0:00:04.5/2",
+        "9" * 5000 + ":00:00",
+    ],
+    ids=lambda value: value[:25],
+)
+def test_invalid_duration_never_enables_seeking(value: str) -> None:
+    """Invalid or unbounded durations must not turn a live stream into a finite track."""
+    assert parse_duration(value) is None
+
+
+def test_parse_duration_uses_whole_seconds_without_rounding_up() -> None:
+    """A fractional duration must not round into the next second."""
+    assert parse_duration("0:00:59.99999999999999999") == 59
+    assert parse_duration("100:00:05.1/2") == 360005
+
+
+def test_metadata_describes_the_selected_resource() -> None:
+    """The selected URI determines duration and format among alternate resources."""
+    metadata = """\
+<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+ xmlns:dc="http://purl.org/dc/elements/1.1/"
+ xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+  <item>
+    <dc:title>AudioBroadcast</dc:title>
+    <upnp:class>object.item.audioItem.musicTrack</upnp:class>
+    <res protocolInfo="http-get:*:application/vnd.apple.mpegurl:*">https://example.org/hls</res>
+    <res protocolInfo="http-get:*:audio/flac:*" duration="0:10:05">https://example.org/song</res>
+  </item>
+</DIDL-Lite>"""
+    track = parse_didl_metadata(metadata, "https://example.org/song")
+    assert track["duration"] == "0:10:05"
+    assert not is_live_stream("https://example.org/song", track)
+    assert is_live_stream(
+        "https://example.org/hls", parse_didl_metadata(metadata, "https://example.org/hls")
+    )
+    assert parse_didl_metadata(metadata, "https://example.org/other")["duration"] is None
+
+
+@pytest.mark.parametrize("kind", ["audioItem.audioBroadcast", "videoItem.videoBroadcast"])
+def test_broadcast_class_overrides_duration(kind: str) -> None:
+    """A broadcast may supply the duration of the song currently on air."""
+    metadata = f"""\
+<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+ xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+  <item><upnp:class>object.item.{kind}</upnp:class>
+    <res duration="0:03:15">https://example.org/live</res>
+  </item>
+</DIDL-Lite>"""
+    assert is_live_stream("https://example.org/live", parse_didl_metadata(metadata))
+
+
+@pytest.mark.parametrize("extension", [".m3u", ".M3U8", ".pls"])
+def test_playlist_detection_uses_only_the_url_path(extension: str) -> None:
+    """Playlist URLs remain unseekable when the sender adds a query or fragment."""
+    assert is_live_stream(f"https://example.org/list{extension}?id=1#part", {})
+    assert not is_live_stream(f"https://example.org/song?from=list{extension}", {})
+
+
+def test_invalid_metadata_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """A malformed document may contain private resource URLs."""
+    with caplog.at_level("INFO"):
+        parse_didl_metadata("<item>https://example.org/private")
+    assert "example.org" not in caplog.text
+
+
 def test_position_for_clamps_elapsed_to_duration() -> None:
     """Reported position advances from its offset but never exceeds duration."""
     instance = _instance()
@@ -127,3 +208,12 @@ def test_freeze_elapsed_and_clear_playback() -> None:
     assert state.play_start_time is None
     assert state.stream_metadata is None
     assert state.metadata_dirty is False
+
+
+def test_clear_playback_forgets_a_pending_seek_and_duplicate_detection() -> None:
+    """A new track must not inherit a pending offset or ignore a matching seek."""
+    instance = replace(_instance(), pending_seek=23, last_seek=(23, 100.0), elapsed_offset=23)
+    clear_playback(instance)
+    assert instance.pending_seek is None
+    assert instance.last_seek is None
+    assert position_for(instance) == (0, 0)

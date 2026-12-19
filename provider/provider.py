@@ -63,11 +63,13 @@ from .lifecycle import RendererCallbacks, RendererRegistry
 from .metadata import (
     clear_playback,
     freeze_elapsed,
+    is_live_stream,
     parse_didl_metadata,
     parse_duration,
     position_for,
 )
 from .models import RendererInstance
+from .seek import PreparedSeek, audio_at
 from .urls import redact_url as _redact_url
 from .urls import validate_outbound_url as _validate_outbound_url
 
@@ -78,6 +80,10 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 LOGGER = logging.getLogger(__name__)
+
+_PREPARE_TIMEOUT = 9
+_HANDOFF_TIMEOUT = 10
+_RETRY_WINDOW = 1.5
 
 
 def _is_concrete_ipv4(value: str) -> bool:
@@ -129,6 +135,7 @@ class DLNAReceiverProvider(PluginProvider):
         # on_source_unselected when the session token matches.
         self._claims: dict[str, tuple[str, str]] = {}
         self._metadata_task: asyncio.Task[None] | None = None
+        self._seeks: dict[str, PreparedSeek] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return editable options for this provider instance."""
@@ -203,6 +210,8 @@ class DLNAReceiverProvider(PluginProvider):
                 on_pause=self._on_pause,
                 on_stop=self._on_stop,
                 on_get_position=position_for,
+                on_seek=self._on_seek,
+                seekable=self._seekable,
                 on_get_volume=self._on_get_volume,
                 on_get_mute=self._on_get_mute,
                 on_set_volume=self._on_set_volume,
@@ -298,15 +307,120 @@ class DLNAReceiverProvider(PluginProvider):
         Yield the audio bytes for an active DLNA stream.
 
         :param streamdetails: The StreamDetails previously returned by get_stream_details.
-        :param seek_position: Ignored — the incoming DLNA stream cannot be seeked.
+        :param seek_position: Ignored for live AudioSources. The DLNA sender controls seeking.
         :raises AudioError: If the source has no active stream or the upstream
             URL cannot be fetched.
         """
-        del seek_position  # live source — no seeking through the bytestream
+        del seek_position
         source_id = streamdetails.item_id
         inst = self._instances.get(source_id)
         stream_url = inst.current_stream_url if inst else None
+        pending = self._seeks.get(source_id)
+        claim = self._claims.get(source_id)
+        if pending:
+            session = self.mass.players.audio_sources.get(source_id)
+            if (
+                not pending.selecting
+                or pending.consumer
+                or not claim
+                or claim == pending.previous
+                or claim[0] != source_id
+                or not session
+                or session.provider_instance_id != self.instance_id
+                or session.source_id != source_id
+                or session.stream_session_id != claim[1]
+                or session.streamdetails is not streamdetails
+                or pending.playback_id not in (None, session.playback_session_id)
+            ):
+                raise AudioError("DLNA seek belongs to a different playback session")
+            pending.playback_id = session.playback_session_id
+            pending.consumer = claim
+            async with contextlib.aclosing(pending.audio):
+                pending.accepted.set()
+                yield pending.head
+                async for chunk in pending.audio:
+                    yield chunk
+            return
+        async with contextlib.aclosing(self._upstream(source_id, stream_url)) as stream:
+            async for chunk in stream:
+                yield chunk
 
+    async def on_source_selected(
+        self,
+        source_id: str,
+        player_id: str,
+        owner_player_id: str,
+        stream_session_id: str,
+    ) -> None:
+        """
+        Claim the renderer's stream for the queue that starts consuming it.
+
+        :param source_id: The AudioSource.item_id that was selected.
+        :param player_id: The player that will receive the stream.
+        :param owner_player_id: The player that owns this playback session.
+        :param stream_session_id: Controller token paired with the matching
+            on_source_unselected call.
+        """
+        del player_id
+        if source_id not in self._instances:
+            return
+        # The source is exclusive: on a cross-queue takeover stop the previous
+        # consumer before replacing its claim (its late on_source_unselected
+        # is rejected by the session-id guard).
+        previous = self._claims.get(source_id)
+        if previous and previous[0] != owner_player_id:
+            try:
+                await self.mass.players.cmd_stop(previous[0])
+            except MusicAssistantError as err:
+                LOGGER.debug("Could not stop previous consumer %s: %s", previous[0], err)
+        self._claims[source_id] = (owner_player_id, stream_session_id)
+        self._ensure_metadata_task()
+        if pending := self._seeks.get(source_id):
+            if not pending.selecting:
+                pending.superseded = True
+        elif previous is None and (inst := self._instances.get(source_id)):
+            if inst.renderer.transport_state == TRANSPORT_STATE_PLAYING and self._seekable(inst):
+                await inst.renderer.refresh_transport_actions()
+
+    async def on_source_unselected(
+        self,
+        source_id: str,
+        owner_player_id: str,
+        stream_session_id: str,
+    ) -> None:
+        """
+        Release the stream claim when MA tears down the queue's stream.
+
+        :param source_id: The AudioSource.item_id whose stream ended.
+        :param owner_player_id: The player whose stream is being torn down.
+        :param stream_session_id: Token paired with on_source_selected; stale
+            tokens from a superseded request are ignored.
+        """
+        claim = self._claims.get(source_id)
+        if claim != (owner_player_id, stream_session_id):
+            return
+        del self._claims[source_id]
+        if (pending := self._seeks.get(source_id)) and pending.previous == claim:
+            return
+        await self._end_playback(source_id)
+
+    async def on_source_released(self, source_id: str, player_id: str) -> None:
+        """
+        Release provider state when Music Assistant's player lets go of the source.
+
+        :param source_id: The AudioSource.item_id that was released.
+        :param player_id: The player that let the source go.
+        """
+        claim = self._claims.get(source_id)
+        if claim is None or claim[0] != player_id:
+            return
+        del self._claims[source_id]
+        if (pending := self._seeks.get(source_id)) and pending.previous == claim:
+            return
+        await self._end_playback(source_id)
+
+    async def _upstream(self, source_id: str, stream_url: str | None) -> AsyncGenerator[bytes]:
+        """Open a fresh stream, applying the same checks to every seek and redirect."""
         # Raise instead of yielding nothing: the server may reuse cached
         # StreamDetails and skip get_stream_details' guard, so this is the
         # last place a stale replay can be surfaced as a proper error.
@@ -367,83 +481,20 @@ class DLNAReceiverProvider(PluginProvider):
             LOGGER.warning(
                 "Error proxying DLNA stream %s",
                 _redact_url(stream_url),
-                exc_info=True,
             )
             return
         LOGGER.debug("DLNA stream ended for %s", source_id)
 
-    async def on_source_selected(
-        self,
-        source_id: str,
-        player_id: str,
-        owner_player_id: str,
-        stream_session_id: str,
-    ) -> None:
-        """
-        Claim the renderer's stream for the queue that starts consuming it.
-
-        :param source_id: The AudioSource.item_id that was selected.
-        :param player_id: The player that will receive the stream.
-        :param owner_player_id: The player that owns this playback session.
-        :param stream_session_id: Controller token paired with the matching
-            on_source_unselected call.
-        """
-        del player_id
-        if source_id not in self._instances:
-            return
-        # The source is exclusive: on a cross-queue takeover stop the previous
-        # consumer before replacing its claim (its late on_source_unselected
-        # is rejected by the session-id guard).
-        previous = self._claims.get(source_id)
-        if previous and previous[0] != owner_player_id:
-            try:
-                await self.mass.players.cmd_stop(previous[0])
-            except MusicAssistantError as err:
-                LOGGER.debug("Could not stop previous consumer %s: %s", previous[0], err)
-        self._claims[source_id] = (owner_player_id, stream_session_id)
-        self._ensure_metadata_task()
-
-    async def on_source_unselected(
-        self,
-        source_id: str,
-        owner_player_id: str,
-        stream_session_id: str,
-    ) -> None:
-        """
-        Release the stream claim when MA tears down the queue's stream.
-
-        :param source_id: The AudioSource.item_id whose stream ended.
-        :param owner_player_id: The player whose stream is being torn down.
-        :param stream_session_id: Token paired with on_source_selected; stale
-            tokens from a superseded request are ignored.
-        """
-        claim = self._claims.get(source_id)
-        if claim != (owner_player_id, stream_session_id):
-            return
-        del self._claims[source_id]
-        # MA stopped consuming: stop elapsed tracking so the metadata loop
-        # doesn't tick forever on state nobody reads. The next SOAP Play
-        # rebuilds the stream metadata from the sender's DIDL.
+    async def _end_playback(self, source_id: str) -> None:
+        """Stop elapsed tracking unless the sender already positioned a new URI."""
         inst = self._instances.get(source_id)
-        if inst:
-            await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
-            clear_playback(inst)
-
-    async def on_source_released(self, source_id: str, player_id: str) -> None:
-        """
-        Release provider state when Music Assistant's player lets go of the source.
-
-        :param source_id: The AudioSource.item_id that was released.
-        :param player_id: The player that let the source go.
-        """
-        claim = self._claims.get(source_id)
-        if claim is None or claim[0] != player_id:
+        if not inst or (
+            inst.pending_seek is not None
+            and inst.renderer.transport_state == TRANSPORT_STATE_STOPPED
+        ):
             return
-        del self._claims[source_id]
-        inst = self._instances.get(source_id)
-        if inst:
-            await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
-            clear_playback(inst)
+        clear_playback(inst)
+        await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
 
     def _configured_target_player_ids(self) -> frozenset[str]:
         """Return the configured connected-player allowlist, or empty for all players."""
@@ -532,8 +583,10 @@ class DLNAReceiverProvider(PluginProvider):
             inst.player_name or "(default)",
             _redact_url(safe_url),
         )
+        clear_playback(inst)
         inst.current_stream_url = safe_url
-        inst.current_metadata = parse_didl_metadata(metadata)
+        inst.current_metadata = parse_didl_metadata(metadata, safe_url)
+        inst.is_live = is_live_stream(safe_url, inst.current_metadata)
 
     async def _on_play(self, inst: RendererInstance, previous_state: str) -> bool:
         """Handle Play — start streaming to this instance's player."""
@@ -548,6 +601,12 @@ class DLNAReceiverProvider(PluginProvider):
 
         if previous_state == TRANSPORT_STATE_PLAYING:
             LOGGER.debug("Player %s is already playing; ignoring duplicate Play", target)
+            return True
+
+        if inst.pending_seek is not None:
+            if not await self._play_from(inst, inst.pending_seek):
+                return False
+            inst.pending_seek = None
             return True
 
         if previous_state == TRANSPORT_STATE_PAUSED:
@@ -572,25 +631,9 @@ class DLNAReceiverProvider(PluginProvider):
             return True
 
         LOGGER.info("Starting playback on player %s", target)
-        meta = inst.current_metadata or {}
-        LOGGER.debug("DIDL metadata for %s: %s", target, meta)
-        duration = parse_duration(meta.get("duration"))
-
-        # Stream metadata for MA UI display; travels with the StreamDetails
-        # and is refreshed through the audio source session by the metadata loop.
-        inst.stream_metadata = StreamMetadata(
-            title=meta.get("title") or "DLNA Stream",
-            artist=meta.get("artist"),
-            album=meta.get("album"),
-            image_url=meta.get("image_url"),
-            duration=duration,
-            uri=inst.current_stream_url,
-            elapsed_time=0,
-            elapsed_time_last_updated=time.time(),
-        )
-
-        # Track playback state for elapsed time
         source_id = self._source_id_for(inst)
+        source_uri = create_uri(MediaType.AUDIO_SOURCE, self.instance_id, source_id)
+        inst.stream_metadata = self._stream_metadata(inst, source_uri)
         inst.play_start_time = time.time()
         inst.elapsed_offset = 0
         inst.metadata_dirty = True
@@ -601,7 +644,6 @@ class DLNAReceiverProvider(PluginProvider):
         # and fail on players that require MA to serve the stream).
         # QueueOption.PLAY overrides any user-configured default enqueue
         # option — the sender expects immediate playback, not enqueueing.
-        source_uri = create_uri(MediaType.AUDIO_SOURCE, self.instance_id, source_id)
         try:
             await self.mass.player_queues.play_media(target, source_uri, option=QueueOption.PLAY)
         except MusicAssistantError as err:
@@ -610,6 +652,191 @@ class DLNAReceiverProvider(PluginProvider):
             return False
         self._ensure_metadata_task()
         return True
+
+    @staticmethod
+    def _stream_metadata(inst: RendererInstance, source_uri: str) -> StreamMetadata:
+        """Describe the sender's track using the bound MA source URI."""
+        meta = inst.current_metadata or {}
+        return StreamMetadata(
+            title=meta.get("title") or "DLNA Stream",
+            artist=meta.get("artist"),
+            album=meta.get("album"),
+            image_url=meta.get("image_url"),
+            duration=parse_duration(meta.get("duration")),
+            uri=source_uri,
+            elapsed_time=inst.elapsed_offset,
+            elapsed_time_last_updated=time.time(),
+        )
+
+    def _can_reopen(self, inst: RendererInstance) -> bool:
+        """Only restart finite tracks on their single, available output."""
+        if not inst.player_id or not inst.current_stream_url or inst.is_live:
+            return False
+        source_id = self._source_id_for(inst)
+        if self._instances.get(source_id) is not inst or position_for(inst)[1] <= 0:
+            return False
+        player = self.mass.players.get_player(inst.player_id, raise_unavailable=False)
+        if not player or not player.available or player.active_group or player.synced_to:
+            return False
+        return not any(member != inst.player_id for member in player.group_members)
+
+    def _seekable(self, inst: RendererInstance) -> bool:
+        """Require a current claim for a paused or playing track."""
+        if not self._can_reopen(inst):
+            return False
+        source_id = self._source_id_for(inst)
+        claim = self._claims.get(source_id)
+        if claim is None:
+            return inst.renderer.transport_state == TRANSPORT_STATE_STOPPED
+        return claim[0] == inst.player_id
+
+    @staticmethod
+    def _set_position(inst: RendererInstance, seconds: int, *, playing: bool) -> None:
+        """Keep the renderer clock and MA metadata on the same timeline."""
+        now = time.time()
+        inst.elapsed_offset = seconds
+        inst.play_start_time = now if playing else None
+        inst.last_seek = (seconds, time.monotonic())
+        if meta := inst.stream_metadata:
+            meta.elapsed_time = seconds
+            meta.elapsed_time_last_updated = now
+            inst.metadata_dirty = True
+
+    async def _on_seek(self, inst: RendererInstance, seconds: int) -> bool:
+        """Apply a sender's time target without starting a stopped or paused player."""
+        if not self._seekable(inst) or not 0 <= seconds < position_for(inst)[1]:
+            return False
+        # A controller can retry the same SOAP command while the player buffers.
+        last = inst.last_seek
+        if last and last[0] == seconds and time.monotonic() - last[1] < _RETRY_WINDOW:
+            return True
+        if inst.renderer.transport_state == TRANSPORT_STATE_PLAYING:
+            return await self._play_from(inst, seconds)
+        inst.pending_seek = seconds
+        self._set_position(inst, seconds, playing=False)
+        return True
+
+    async def _play_from(self, inst: RendererInstance, seconds: int) -> bool:
+        """Prepare the new stream before releasing the existing playback session."""
+        source_id = self._source_id_for(inst)
+        if not self._seekable(inst) or source_id in self._seeks:
+            return False
+        previous = self._claims.get(source_id)
+        url = inst.current_stream_url
+        audio = audio_at(self._upstream(source_id, url), seconds)
+        pending = None
+        completed = False
+        try:
+            async with asyncio.timeout(_PREPARE_TIMEOUT):
+                head = await anext(audio)
+            if (
+                self._claims.get(source_id) != previous
+                or inst.current_stream_url != url
+                or not self._seekable(inst)
+            ):
+                return False
+            pending = PreparedSeek(audio, head, previous)
+            self._seeks[source_id] = pending
+            async with asyncio.timeout(_HANDOFF_TIMEOUT):
+                await self._replace_stream(inst, source_id, pending)
+            completed = True
+            self._set_position(inst, seconds, playing=True)
+            if inst.stream_metadata:
+                self.mass.players.audio_sources.update_metadata(
+                    inst.player_id, source_id, self.instance_id, inst.stream_metadata
+                )
+            self._ensure_metadata_task()
+        except (TimeoutError, StopAsyncIteration, OSError, MusicAssistantError) as err:
+            LOGGER.warning("DLNA seek failed for %s (%s)", source_id, type(err).__name__)
+            return False
+        finally:
+            try:
+                if pending and not completed and pending.playback_id:
+                    pending.selecting = False
+                    await self._discard_seek(inst, source_id, pending.playback_id)
+            finally:
+                if pending is not None:
+                    self._seeks.pop(source_id, None)
+                if not pending or not pending.consumer:
+                    await audio.aclose()
+                if pending and not self._claims.get(source_id):
+                    clear_playback(inst)
+                    await inst.renderer.set_transport_state(TRANSPORT_STATE_STOPPED)
+        return True
+
+    async def _discard_seek(self, inst: RendererInstance, source_id: str, playback_id: str) -> None:
+        """Release a failed selection without stopping a subsequently selected source."""
+        try:
+            async with asyncio.timeout(_HANDOFF_TIMEOUT):
+                await self.mass.players.deselect_source(
+                    inst.player_id,
+                    provider_instance_id=self.instance_id,
+                    source_id=source_id,
+                    playback_session_id=playback_id,
+                )
+        except (TimeoutError, MusicAssistantError) as err:
+            LOGGER.warning(
+                "Could not release failed seek for %s (%s)", source_id, type(err).__name__
+            )
+
+    async def _replace_stream(
+        self, inst: RendererInstance, source_id: str, pending: PreparedSeek
+    ) -> None:
+        """Re-probe the new audio by replacing only the source session we own."""
+        players = self.mass.players
+        target = inst.player_id
+        session = players.audio_sources.get(target)
+        # Re-selecting in place retains the old codec. A seek can change e.g.
+        # FLAC to WAV, so end the matching session and let MA probe from scratch.
+        if pending.previous:
+            if (
+                not session
+                or session.provider_instance_id != self.instance_id
+                or session.source_id != source_id
+                or session.stream_session_id != pending.previous[1]
+            ):
+                raise AudioError("Source changed before seek")
+            await players.deselect_source(
+                target,
+                provider_instance_id=self.instance_id,
+                source_id=source_id,
+                playback_session_id=session.playback_session_id,
+            )
+        if (
+            players.audio_sources.get(target)
+            or self._claims.get(source_id)
+            or pending.superseded
+            or not self._can_reopen(inst)
+        ):
+            raise AudioError("Source changed during seek")
+        uri = create_uri(MediaType.AUDIO_SOURCE, self.instance_id, source_id)
+        if inst.stream_metadata is None:
+            inst.stream_metadata = self._stream_metadata(inst, uri)
+        pending.selecting = True
+        try:
+            await self.mass.player_queues.play_media(target, uri, option=QueueOption.PLAY)
+        finally:
+            # A cancelled selection can leave an MA session before a player
+            # has claimed its stream. Keep its identity for bounded cleanup.
+            selected = players.audio_sources.get(target)
+            if (
+                selected
+                and selected.provider_instance_id == self.instance_id
+                and selected.source_id == source_id
+                and pending.playback_id is None
+            ):
+                pending.playback_id = selected.playback_session_id
+        if not pending.playback_id:
+            raise AudioError("No playback session for DLNA seek")
+        await pending.accepted.wait()
+        selected = players.audio_sources.get(target)
+        if (
+            not pending.consumer
+            or self._claims.get(source_id) != pending.consumer
+            or not selected
+            or selected.playback_session_id != pending.playback_id
+        ):
+            raise AudioError("Source released during seek")
 
     async def _on_pause(self, inst: RendererInstance) -> bool:
         """Handle Pause for this instance's player."""
@@ -635,6 +862,9 @@ class DLNAReceiverProvider(PluginProvider):
 
     async def _on_stop(self, inst: RendererInstance) -> bool:
         """Handle Stop for this instance's player."""
+        if inst.pending_seek is not None and not self._has_claim(inst):
+            clear_playback(inst)
+            return True
         if not inst.player_id or not self._has_claim(inst):
             LOGGER.warning("Ignoring Stop for %s: source is no longer owned", inst.player_id)
             return False

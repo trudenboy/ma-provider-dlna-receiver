@@ -206,6 +206,8 @@ def _callbacks() -> RendererCallbacks:
         on_pause=cast("Any", _play),
         on_stop=cast("Any", _stop),
         on_get_position=lambda _instance: (0, 0),
+        on_seek=cast("Any", _play),
+        seekable=lambda _instance: True,
         on_get_volume=_volume,
         on_get_mute=_mute,
         on_set_volume=cast("Any", _noop),

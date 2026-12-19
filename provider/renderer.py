@@ -8,6 +8,7 @@ control points. Includes GENA eventing for state change notifications.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -32,6 +33,7 @@ from .constants import (
     UPNP_SERVICE_RENDERING_CONTROL,
 )
 from .eventing import EventingManager
+from .metadata import parse_duration
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,7 @@ SoapCallback = Callable[..., Awaitable[None]]
 PlayCallback = Callable[[str], Awaitable[bool]]
 PauseCallback = Callable[[], Awaitable[bool]]
 StopCallback = Callable[[], Awaitable[bool]]
+SeekCallback = Callable[[int], Awaitable[bool]]
 PositionCallback = Callable[[], tuple[int, int]]
 VolumeGetterCallback = Callable[[], Awaitable[int | None]]
 MuteGetterCallback = Callable[[], Awaitable[bool | None]]
@@ -94,6 +97,7 @@ class UPnPRenderer:
 
         # Transport state
         self.transport_state: str = TRANSPORT_STATE_NO_MEDIA
+        self._transport_lock = asyncio.Lock()
         self.current_uri: str = ""
         self.current_uri_metadata: str = ""
         self.volume: int = 50
@@ -116,6 +120,8 @@ class UPnPRenderer:
         self.on_play: PlayCallback | None = None
         self.on_pause: PauseCallback | None = None
         self.on_stop: StopCallback | None = None
+        self.on_seek: SeekCallback | None = None
+        self.seekable: Callable[[], bool] | None = None
         self.on_get_position: PositionCallback | None = None
         self.on_get_volume: VolumeGetterCallback | None = None
         self.on_get_mute: MuteGetterCallback | None = None
@@ -176,6 +182,10 @@ class UPnPRenderer:
         if self.transport_state == state:
             return
         self.transport_state = state
+        await self._notify_av_transport_change()
+
+    async def refresh_transport_actions(self) -> None:
+        """Publish LastChange when available actions change without a state transition."""
         await self._notify_av_transport_change()
 
     async def apply_volume(self, volume: int | None, mute: bool | None) -> None:
@@ -345,10 +355,69 @@ class UPnPRenderer:
         action_name = soap_action.rsplit("#", 1)[-1] if "#" in soap_action else ""
         LOGGER.debug("AVTransport action: %s", action_name)
 
+        # A replacement stream must finish its handoff before another command
+        # changes the loaded track. Position and state reads stay responsive.
+        if action_name in {"Seek", "SetAVTransportURI", "Play", "Pause", "Stop"}:
+            async with self._transport_lock:
+                return await self._dispatch_av_transport(body, action_name)
+        return await self._dispatch_av_transport(body, action_name)
+
+    def _can_seek(self, duration: int) -> bool:
+        """Return whether the current single track supports time-based seeking."""
+        return (
+            duration > 0
+            and self.on_seek is not None
+            and self.seekable is not None
+            and self.seekable()
+        )
+
+    def _actions(self, duration: int) -> str:
+        """List actions available on the loaded track for SOAP and LastChange."""
+        if not self.current_uri:
+            return ""
+        actions = ["Stop", "Pause"] if self.transport_state == TRANSPORT_STATE_PLAYING else ["Play"]
+        if self.transport_state == TRANSPORT_STATE_PAUSED:
+            actions.append("Stop")
+        if self._can_seek(duration):
+            actions.append("Seek")
+        return ",".join(actions)
+
+    async def _seek(self, body: str, duration: int) -> web.Response:
+        """Seek from the start of the sole track without changing the transport state."""
+        unit = self._extract_xml_value(body, "Unit")
+        target = self._extract_xml_value(body, "Target")
+        if unit is None or target is None:
+            return self._soap_error(402, "Invalid Args")
+        if unit not in ("REL_TIME", "ABS_TIME") or self.on_seek is None:
+            return self._soap_error(710, "Seek mode not supported")
+        if not self.current_uri:
+            return self._soap_error(701, "Transition not available")
+        if not self._can_seek(duration):
+            return self._soap_error(710, "Seek mode not supported")
+        seconds = parse_duration(target, require_hours=True)
+        if seconds is None or seconds >= duration:
+            return self._soap_error(711, "Illegal seek target")
+        if not await self.on_seek(seconds):
+            return self._soap_error(701, "Transition not available")
+        await self._notify_av_transport_change()
+        return self._soap_response("Seek", UPNP_SERVICE_AV_TRANSPORT)
+
+    async def _dispatch_av_transport(self, body: str, action_name: str) -> web.Response:
+        """Dispatch an AVTransport action to the bound provider."""
+        if action_name in {"GetCurrentTransportActions", "Seek"}:
+            if self._extract_xml_value(body, "InstanceID") not in (None, "0"):
+                return self._soap_error(718, "Invalid InstanceID")
+            _, duration = self.on_get_position() if self.on_get_position else (0, 0)
+            if action_name == "Seek":
+                return await self._seek(body, duration)
+            return self._soap_response(
+                action_name, UPNP_SERVICE_AV_TRANSPORT, {"Actions": self._actions(duration)}
+            )
+
         if action_name == "SetAVTransportURI":
             uri = self._extract_xml_value(body, "CurrentURI") or ""
             metadata = self._extract_xml_value(body, "CurrentURIMetaData")
-            LOGGER.debug("SetAVTransportURI raw metadata (first 500): %s", (metadata or "")[:500])
+            LOGGER.debug("SetAVTransportURI metadata received: %d chars", len(metadata or ""))
             # Validate before mutating state: if the callback rejects the URI
             # (raises ValueError), keep the prior transport state intact and
             # surface a SOAP fault so the control point knows it was refused,
@@ -383,12 +452,6 @@ class UPnPRenderer:
                 return self._soap_error(701, "Transition not available")
             await self.set_transport_state(TRANSPORT_STATE_STOPPED)
             return self._soap_response(action_name, UPNP_SERVICE_AV_TRANSPORT)
-
-        if action_name == "Seek":
-            unit = self._extract_xml_value(body, "Unit") or ""
-            target = self._extract_xml_value(body, "Target") or ""
-            LOGGER.info("Seek requested: Unit=%s, Target=%s", unit, target)
-            return self._soap_error(710, "Seek mode not supported")
 
         if action_name == "GetTransportInfo":
             return self._soap_response(
@@ -761,9 +824,14 @@ class UPnPRenderer:
 
     def _get_av_transport_vars(self) -> dict[str, str]:
         """Get current AVTransport state as a LastChange XML fragment."""
+        _, duration = self.on_get_position() if self.on_get_position else (0, 0)
+        duration_value = _format_upnp_time(duration)
         last_change = self._build_last_change(
             "urn:schemas-upnp-org:metadata-1-0/AVT/",
             {
+                "CurrentTransportActions": self._actions(duration),
+                "CurrentTrackDuration": duration_value,
+                "CurrentMediaDuration": duration_value,
                 "TransportState": self.transport_state,
                 "TransportStatus": "OK",
                 "TransportPlaySpeed": "1",

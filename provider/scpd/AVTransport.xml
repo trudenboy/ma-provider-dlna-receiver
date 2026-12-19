@@ -210,8 +210,27 @@
         </argument>
       </argumentList>
     </action>
+    <action>
+      <name>GetCurrentTransportActions</name>
+      <argumentList>
+        <argument>
+          <name>InstanceID</name>
+          <direction>in</direction>
+          <relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable>
+        </argument>
+        <argument>
+          <name>Actions</name>
+          <direction>out</direction>
+          <relatedStateVariable>CurrentTransportActions</relatedStateVariable>
+        </argument>
+      </argumentList>
+    </action>
   </actionList>
   <serviceStateTable>
+    <stateVariable sendEvents="no">
+      <name>CurrentTransportActions</name>
+      <dataType>string</dataType>
+    </stateVariable>
     <stateVariable sendEvents="no">
       <name>A_ARG_TYPE_InstanceID</name>
       <dataType>ui4</dataType>
@@ -221,7 +240,7 @@
       <dataType>string</dataType>
       <allowedValueList>
         <allowedValue>REL_TIME</allowedValue>
-        <allowedValue>TRACK_NR</allowedValue>
+        <allowedValue>ABS_TIME</allowedValue>
       </allowedValueList>
     </stateVariable>
     <stateVariable sendEvents="no">
